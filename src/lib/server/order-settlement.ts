@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import Razorpay from "razorpay";
 import { env } from "@/lib/env";
 import { hit } from "@/lib/server/rate-limit";
+import { notifyOrderPaid } from "@/lib/server/mail/order-emails";
 
 /**
  * Settle a pending order against Razorpay's authoritative payment record.
@@ -155,6 +156,10 @@ export async function reconcileOrder(
     } catch (redeemError) {
       console.error(`[settlement] coupon redemption threw for ${order.order_number}`, redeemError);
     }
+
+    // A payment found only by the sweep never reached verify-payment or the
+    // webhook, so this is the customer's only confirmation.
+    notifyOrderPaid(order.id);
 
     return { outcome: "paid", paymentId: successful.id };
   }

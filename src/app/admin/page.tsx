@@ -34,6 +34,7 @@ import {
   Inbox,
   Ticket,
   ExternalLink,
+  MailOpen,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '../../context/AuthContext';
@@ -78,6 +79,16 @@ import {
   stockLevel,
   usePagination,
 } from './_components/ui';
+import { EmailTemplatesTab } from './_components/EmailTemplatesTab';
+import { OrderSaveDialog, type EmailChoice, type OrderSnapshot } from './_components/OrderSaveDialog';
+import { STATUS_EMAIL_LABELS } from '../../lib/order-email-rules';
+import {
+  ACTIVITY_TABS,
+  usePolling,
+  useActivitySignals,
+  useTitleBadge,
+  type ActivityTab,
+} from './_components/useActivitySignals';
 
 interface Category {
   id: string;
@@ -287,6 +298,7 @@ const TAB_META: Record<string, { title: string; description: string }> = {
   messages: { title: 'Messages', description: 'Enquiries sent through the contact form' },
   subscribers: { title: 'Subscribers', description: 'Newsletter mailing list' },
   coupons: { title: 'Promo codes', description: 'Discount codes customers can apply at checkout' },
+  emails: { title: 'Email', description: 'What customers receive by email, and when' },
   settings: { title: 'Settings', description: 'Connection status for content and data services' },
 };
 
@@ -383,6 +395,36 @@ const AdminDashboard: React.FC = () => {
 
   /** Non-null only while the typed link is something the customer could open. */
   const previewTrackingUrl = useMemo(() => normalizeTrackingUrl(modTrackingUrl), [modTrackingUrl]);
+
+  // The save confirmation compares the stored order with the editor's fields.
+  // Memoised: the dialog re-checks sent emails and re-renders previews when
+  // these change, so they must only change when a value does.
+  const [isSaveOrderDialogOpen, setIsSaveOrderDialogOpen] = useState<boolean>(false);
+  const orderBefore = useMemo<OrderSnapshot | null>(
+    () =>
+      selectedOrder
+        ? {
+            order_status: selectedOrder.order_status,
+            payment_status: selectedOrder.payment_status,
+            tracking_number: selectedOrder.tracking_number || '',
+            tracking_url: selectedOrder.tracking_url || '',
+            estimated_delivery: selectedOrder.estimated_delivery
+              ? new Date(selectedOrder.estimated_delivery).toISOString().split('T')[0]
+              : '',
+          }
+        : null,
+    [selectedOrder]
+  );
+  const orderDraft = useMemo<OrderSnapshot>(
+    () => ({
+      order_status: modOrderStatus,
+      payment_status: modPaymentStatus,
+      tracking_number: modTrackingNumber.trim(),
+      tracking_url: previewTrackingUrl || '',
+      estimated_delivery: modEstimatedDelivery,
+    }),
+    [modOrderStatus, modPaymentStatus, modTrackingNumber, previewTrackingUrl, modEstimatedDelivery]
+  );
 
   // Inventory & Product Create/Edit States
   const [isProductModalOpen, setIsProductModalOpen] = useState<boolean>(false);
@@ -555,6 +597,58 @@ const AdminDashboard: React.FC = () => {
   }, []);
 
   /**
+   * Background check for new orders, messages, reviews, sign-ups and
+   * subscribers — only the feeds that can change on their own, never the
+   * catalogue or Sanity. Silent: no spinner, and a failed poll just waits for
+   * the next one. New items show up as counts beside the sidebar labels.
+   */
+  const pollActivity = async () => {
+    const feeds = [
+      { url: '/api/admin/orders?limit=100', field: 'orders' },
+      { url: '/api/admin/messages', field: 'messages' },
+      { url: '/api/admin/reviews', field: 'reviews' },
+      { url: '/api/admin/customers', field: 'customers' },
+      { url: '/api/admin/subscribers', field: 'subscribers' },
+    ] as const;
+
+    const results = await Promise.all(
+      feeds.map(async (feed) => {
+        try {
+          const res = await fetch(feed.url, { cache: 'no-store' });
+          const data = await res.json().catch(() => ({}));
+          return res.ok && data?.success ? data[feed.field] : undefined;
+        } catch {
+          return undefined;
+        }
+      })
+    );
+    const [nextOrders, nextMessages, nextReviews, nextCustomers, nextSubscribers] = results;
+
+    if (nextOrders) {
+      const paidBefore = new Set(orders.filter((o) => o.payment_status === 'paid').map((o) => o.id));
+      const newlyPaid = (nextOrders as Order[]).some(
+        (o) => o.payment_status === 'paid' && !paidBefore.has(o.id)
+      );
+      setOrders(nextOrders);
+      if (newlyPaid) {
+        // Revenue and order totals on the overview are now out of date.
+        fetch(`/api/admin/stats?range=${salesRange}`, { cache: 'no-store' })
+          .then((res) => res.json())
+          .then((data) => data?.success && data.stats && setStats(data.stats))
+          .catch(() => {});
+      }
+    }
+
+    if (nextMessages) setMessages(nextMessages);
+
+    if (nextReviews) setReviews(nextReviews);
+    if (nextCustomers) setCustomers(nextCustomers);
+    if (nextSubscribers) setSubscribers(nextSubscribers);
+  };
+
+  usePolling(pollActivity, 45_000, !loading);
+
+  /**
    * Reload only the stats payload for a new chart window.
    *
    * Changing the range must not re-pull orders, products, customers and the
@@ -627,14 +721,14 @@ const AdminDashboard: React.FC = () => {
     setIsOrderDrawerOpen(true);
   };
 
-  const handleUpdateOrder = async () => {
+  /** "Save changes" in the drawer: validate, then ask for confirmation. */
+  const handleRequestSaveOrder = () => {
     if (!selectedOrder) return;
 
     // Checked here as well as server-side so a mistyped link is caught before
     // the round trip, while the admin is still looking at the field.
     const trackingUrlInput = modTrackingUrl.trim();
-    const trackingUrl = normalizeTrackingUrl(trackingUrlInput);
-    if (trackingUrlInput && !trackingUrl) {
+    if (trackingUrlInput && !normalizeTrackingUrl(trackingUrlInput)) {
       toast({
         title: 'Invalid Tracking Link',
         description: 'Paste the full tracking web address, e.g. https://www.delhivery.com/track/123.',
@@ -642,6 +736,14 @@ const AdminDashboard: React.FC = () => {
       });
       return;
     }
+
+    setIsSaveOrderDialogOpen(true);
+  };
+
+  /** Confirmed in `OrderSaveDialog`: save, then send exactly the emails ticked there. */
+  const handleUpdateOrder = async (emails: EmailChoice[]) => {
+    if (!selectedOrder) return;
+    const trackingUrl = normalizeTrackingUrl(modTrackingUrl.trim());
 
     setIsSavingOrder(true);
 
@@ -655,15 +757,39 @@ const AdminDashboard: React.FC = () => {
           tracking_number: modTrackingNumber,
           tracking_url: trackingUrl,
           estimated_delivery: modEstimatedDelivery || null,
+          emails,
         }),
       });
 
       const data = await res.json();
       if (res.ok && data.success) {
+        setIsSaveOrderDialogOpen(false);
         toast({
           title: 'Order Updated',
           description: `Order #${selectedOrder.order_number} details saved successfully.`,
         });
+
+        // The save stands either way; a send that did not happen is reported
+        // on its own so it is not mistaken for a failed save.
+        for (const result of (data.emails ?? []) as {
+          kind: keyof typeof STATUS_EMAIL_LABELS;
+          status: 'sent' | 'already_sent' | 'skipped' | 'failed';
+          recipient?: string;
+          reason?: string;
+        }[]) {
+          const label = STATUS_EMAIL_LABELS[result.kind] ?? 'Email';
+          if (result.status === 'sent') {
+            toast({ title: `${label} email sent`, description: `Sent to ${result.recipient}.` });
+          } else if (result.status === 'already_sent') {
+            toast({ title: `${label} email not sent`, description: 'It had already been sent for this order.' });
+          } else {
+            toast({
+              title: `${label} email not sent`,
+              description: result.reason || 'The email could not be sent.',
+              variant: 'destructive',
+            });
+          }
+        }
 
         setOrders((prev) => prev.map((o) => o.id === selectedOrder.id ? { ...o, ...data.order } : o));
         setSelectedOrder((prev) => prev ? { ...prev, ...data.order } : null);
@@ -1615,15 +1741,31 @@ const AdminDashboard: React.FC = () => {
     return acc;
   }, {} as Record<string, number>);
 
-  const navTabs = [
+  // What counts as "new" per tab. Orders only once paid: a pending order is a
+  // customer still at checkout, and most of those never complete.
+  const paidOrders = useMemo(() => orders.filter((o) => o.payment_status === 'paid'), [orders]);
+  const activityFeeds = useMemo(
+    () => ({ orders: paidOrders, messages, reviews, customers, subscribers }),
+    [paidOrders, messages, reviews, customers, subscribers]
+  );
+  const { newCounts, isNew } = useActivitySignals(activeTab, activityFeeds, !loading);
+  useTitleBadge(ACTIVITY_TABS.reduce((sum, tab) => sum + newCounts[tab], 0));
+
+  const navTabs: {
+    id: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    activity?: ActivityTab;
+  }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'orders', label: 'Orders', icon: ShoppingBag, count: realOrders.length },
-    { id: 'inventory', label: 'Inventory', icon: Package, count: products.length },
-    { id: 'customers', label: 'Customers', icon: Users, count: customers.length },
-    { id: 'reviews', label: 'Reviews', icon: Star, count: reviews.length },
-    { id: 'messages', label: 'Messages', icon: MessageSquare, count: messages.length },
-    { id: 'subscribers', label: 'Subscribers', icon: Mail, count: subscribers.length },
-    { id: 'coupons', label: 'Promo codes', icon: Ticket, count: coupons.length },
+    { id: 'orders', label: 'Orders', icon: ShoppingBag, activity: 'orders' },
+    { id: 'inventory', label: 'Inventory', icon: Package },
+    { id: 'customers', label: 'Customers', icon: Users, activity: 'customers' },
+    { id: 'reviews', label: 'Reviews', icon: Star, activity: 'reviews' },
+    { id: 'messages', label: 'Messages', icon: MessageSquare, activity: 'messages' },
+    { id: 'subscribers', label: 'Subscribers', icon: Mail, activity: 'subscribers' },
+    { id: 'coupons', label: 'Promo codes', icon: Ticket },
+    { id: 'emails', label: 'Email', icon: MailOpen },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
@@ -1650,6 +1792,7 @@ const AdminDashboard: React.FC = () => {
       {navTabs.map((tab) => {
         const Icon = tab.icon;
         const isActive = activeTab === tab.id;
+        const fresh = tab.activity && !isActive ? newCounts[tab.activity] : 0;
         return (
           <button
             key={tab.id}
@@ -1665,13 +1808,14 @@ const AdminDashboard: React.FC = () => {
               <Icon className={`h-4 w-4 flex-shrink-0 ${isActive ? 'text-white' : 'text-slate-400'}`} />
               {tab.label}
             </span>
-            {tab.count !== undefined && (
+            {fresh > 0 && (
               <span
-                className={`rounded px-1.5 py-0.5 text-xs tabular-nums ${
-                  isActive ? 'bg-white/15 text-white' : 'bg-slate-100 text-slate-500'
-                }`}
+                className="flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-xs font-semibold tabular-nums text-white"
+                style={{ backgroundColor: BRAND }}
+                aria-label={`${fresh} new`}
+                title={`${fresh} new`}
               >
-                {tab.count}
+                {fresh}
               </span>
             )}
           </button>
@@ -2050,7 +2194,10 @@ const AdminDashboard: React.FC = () => {
                     {orderPage.pageItems.map((o) => (
                       <Tr key={o.id} onClick={() => handleOpenOrderDrawer(o)}>
                         <Td>
-                          <Mono className="font-medium text-slate-900">#{o.order_number}</Mono>
+                          <div className="flex items-center gap-2">
+                            <Mono className="font-medium text-slate-900">#{o.order_number}</Mono>
+                            {isNew(o.id) && <Badge tone="danger">New</Badge>}
+                          </div>
                         </Td>
                         <Td className="whitespace-nowrap text-slate-600">{shortDate(o.created_at)}</Td>
                         <Td>
@@ -2553,7 +2700,10 @@ const AdminDashboard: React.FC = () => {
                         }}
                       >
                         <Td>
-                          <p className="font-medium text-slate-900">{m.name}</p>
+                          <p className="flex items-center gap-2 font-medium text-slate-900">
+                            {m.name}
+                            {isNew(m.id) && <Badge tone="danger">New</Badge>}
+                          </p>
                           <p className="mt-0.5 text-xs text-slate-500">{m.email}</p>
                         </Td>
                         <Td className="font-medium text-slate-900">{m.subject}</Td>
@@ -2807,6 +2957,9 @@ const AdminDashboard: React.FC = () => {
               </div>
             )}
 
+            {/* ========================== EMAIL TEMPLATES ========================== */}
+            {activeTab === 'emails' && <EmailTemplatesTab />}
+
             {/* ============================ SETTINGS ============================ */}
             {activeTab === 'settings' && (
               <div className="max-w-2xl space-y-4">
@@ -3003,7 +3156,7 @@ const AdminDashboard: React.FC = () => {
                 </Field>
               </div>
               <div className="mt-4 flex justify-end">
-                <Action variant="primary" size="sm" onClick={handleUpdateOrder} disabled={isSavingOrder}>
+                <Action variant="primary" size="sm" onClick={handleRequestSaveOrder} disabled={isSavingOrder}>
                   {isSavingOrder ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
@@ -4050,6 +4203,20 @@ const AdminDashboard: React.FC = () => {
         busy={isDeletingCoupon}
         onConfirm={handleDeleteCoupon}
       />
+
+      {selectedOrder && orderBefore && (
+        <OrderSaveDialog
+          open={isSaveOrderDialogOpen}
+          onOpenChange={setIsSaveOrderDialogOpen}
+          orderId={selectedOrder.id}
+          orderNumber={selectedOrder.order_number}
+          customerEmail={selectedOrder.customer_email || selectedOrder.users?.email || ''}
+          before={orderBefore}
+          draft={orderDraft}
+          busy={isSavingOrder}
+          onConfirm={handleUpdateOrder}
+        />
+      )}
 
       <ConfirmDeleteDialog
         open={isDeleteOrderDialogOpen}
