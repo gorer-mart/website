@@ -499,7 +499,7 @@ export function SelectField({
 export function TextAreaField({
   className,
   ...props
-}: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
+}: React.ComponentProps<'textarea'>) {
   return <textarea {...props} className={cn(CONTROL, 'px-3 py-2', className)} />;
 }
 
