@@ -7,6 +7,7 @@ import { createAdminSupabaseClient } from "@/lib/supabase/admin";
 import { getAuthenticatedUser } from "@/lib/server/auth";
 import { apiError, readJson } from "@/lib/server/http";
 import { hit, rateLimitResponse } from "@/lib/server/rate-limit";
+import { notifyOrderPaid } from "@/lib/server/mail/order-emails";
 
 export const dynamic = "force-dynamic";
 
@@ -173,6 +174,11 @@ export async function POST(request: Request) {
     } catch (redeemError) {
       console.error("[verify-payment] coupon redemption threw", redeemError);
     }
+
+    // ---- 8. Confirmation emails ------------------------------------------
+    // Runs after the response; the webhook may get here too, and whichever
+    // arrives second finds the email already claimed.
+    notifyOrderPaid(order.id);
 
     return NextResponse.json({
       success: true,

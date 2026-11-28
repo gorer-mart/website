@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { env } from "@/lib/env";
 import { createAdminSupabaseClient } from "@/lib/supabase/admin";
+import { notifyOrderPaid, notifyOrderRefunded } from "@/lib/server/mail/order-emails";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = "auto";
@@ -131,6 +132,10 @@ export async function POST(request: Request) {
         console.error("[razorpay-webhook] coupon redemption threw", redeemError);
       }
 
+      // Queued after the response, so a slow mail provider can never push this
+      // handler past Razorpay's timeout and trigger a retry.
+      notifyOrderPaid(order.id);
+
       return NextResponse.json({ success: true });
     }
 
@@ -164,11 +169,18 @@ export async function POST(request: Request) {
       const refund = event?.payload?.refund?.entity;
       const relatedPaymentId = refund?.payment_id;
       if (relatedPaymentId) {
-        const { error } = await supabase
+        const { data: refundedOrders, error } = await supabase
           .from("orders")
           .update({ payment_status: "refunded" })
-          .eq("razorpay_payment_id", relatedPaymentId);
+          .eq("razorpay_payment_id", relatedPaymentId)
+          .select("id");
         if (error) console.error("[razorpay-webhook] refund update failed", error);
+
+        // `refund.created` only means the refund was initiated; tell the
+        // customer once the money has actually been sent back.
+        if (!error && eventName === "refund.processed") {
+          for (const refunded of refundedOrders ?? []) notifyOrderRefunded(refunded.id);
+        }
       }
       return NextResponse.json({ success: true });
     }
